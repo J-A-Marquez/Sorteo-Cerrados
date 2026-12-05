@@ -3,112 +3,141 @@ from io import BytesIO
 import pandas as pd
 import streamlit as st
 
-# Configuración de la página
-st.set_page_config(page_title="Sorteo de Torneo", page_icon="♟️", layout="centered")
-
-st.title("♟️ Sorteo de Números de Torneo")
-st.write(
-    "Sube el archivo Excel del ranking inicial (formato Info64) para realizar el sorteo."
+st.set_page_config(
+    page_title="Sorteo de Torneo", page_icon="♟️", layout="centered"
 )
+st.title("♟️ Sorteo de Números de Torneo")
+st.write("Sube el archivo Excel del ranking inicial para realizar el sorteo.")
 
-# 1. Solicitar el archivo Excel
-archivo_subido = st.file_uploader("Selecciona el archivo Excel", type=["xlsx", "xls"])
+archivo_subido = st.file_uploader(
+    "Selecciona el archivo Excel", type=["xlsx", "xls"]
+)
 
 if archivo_subido is not None:
     try:
-        # Leemos el Excel completo sin cabecera para extraer primero el nombre del torneo
-        df_raw = pd.read_excel(archivo_subido, header=None)
+        # Leer una sola vez todo el contenido sin cabecera
+        df_raw = pd.read_excel(archivo_subido, header=None, engine="openpyxl")
 
-        # Extraer el nombre del torneo de la primera fila (fila 0, columna 0)
-        nombre_torneo = str(df_raw.iloc[0, 0]).strip()
+        if df_raw.empty:
+            st.error("El archivo Excel está vacío.")
+            st.stop()
 
-        # Buscar dinámicamente en qué fila está la cabecera 'Name' (en tu archivo es la fila 5 / índice 4)
+        # Nombre del torneo en la primera fila (primera celda no vacía)
+        fila_0 = df_raw.iloc[0].dropna()
+        nombre_torneo = (
+            str(fila_0.iloc[0]).strip()
+            if not fila_0.empty
+            else "Torneo sin nombre"
+        )
+
+        # Buscar la fila donde está la cabecera de jugadores
         fila_cabecera = None
+        col_nombre_idx = None
+
         for idx, row in df_raw.iterrows():
-            if "Name" in row.values:
-                fila_cabecera = idx
+            for col_idx, val in enumerate(row):
+                if pd.notna(val) and str(val).strip().lower() in [
+                    "name",
+                    "nombre",
+                    "jugador",
+                ]:
+                    fila_cabecera = idx
+                    col_nombre_idx = col_idx
+                    break
+            if fila_cabecera is not None:
                 break
 
-        if fila_cabecera is None:
+        if fila_cabecera is None or col_nombre_idx is None:
             st.error(
-                "No se encontró la columna 'Name' en el archivo Excel. Verifica el formato."
+                "No se encontró la columna de nombres de jugadores ('Name')."
             )
-        else:
-            # Volver a leer el archivo usando la fila encontrada como cabecera
-            archivo_subido.seek(0)
-            df_jugadores = pd.read_excel(archivo_subido, header=fila_cabecera)
+            st.dataframe(df_raw.head(10))
+            st.stop()
 
-            # Limpiar filas vacías y el pie de página de Info64
-            # Nos quedamos solo con las filas donde 'Ran.' sea un número válido
+        # Construir el DataFrame de jugadores a partir de la fila de cabecera
+        cabeceras = [
+            str(c).strip() if pd.notna(c) else f"Col_{i}"
+            for i, c in enumerate(df_raw.iloc[fila_cabecera])
+        ]
+        df_jugadores = df_raw.iloc[fila_cabecera + 1 :].copy()
+        df_jugadores.columns = cabeceras
+
+        nombre_col = cabeceras[col_nombre_idx]
+
+        # Filtrar filas donde haya un nombre válido y no sea una nota/enlace al final
+        df_jugadores = df_jugadores[df_jugadores[nombre_col].notna()].copy()
+        df_jugadores[nombre_col] = (
+            df_jugadores[nombre_col].astype(str).str.strip()
+        )
+        df_jugadores = df_jugadores[
+            (df_jugadores[nombre_col] != "")
+            & (~df_jugadores[nombre_col].str.contains("http", case=False))
+        ]
+
+        # Si existe columna 'Ran.', mantener solo filas con ranking numérico
+        if "Ran." in df_jugadores.columns:
             df_jugadores = df_jugadores[
                 pd.to_numeric(df_jugadores["Ran."], errors="coerce").notna()
-            ].copy()
+            ]
 
-            # Extraer la lista limpia de nombres de jugadores
-            jugadores = df_jugadores["Name"].dropna().astype(str).tolist()
-            n_jugadores = len(jugadores)
+        jugadores = df_jugadores[nombre_col].tolist()
+        n_jugadores = len(jugadores)
 
-            # Mostrar información del torneo
-            st.header(f"🏆 {nombre_torneo}")
-            st.info(f"Total de jugadores inscritos: **{n_jugadores}**")
+        if n_jugadores == 0:
+            st.warning("No se encontraron jugadores válidos en la tabla.")
+            st.stop()
 
-            # Inicializar o reiniciar el estado del sorteo si se cambia de archivo
-            if (
-                "torneo_actual" not in st.session_state
-                or st.session_state.torneo_actual != nombre_torneo
-            ):
-                st.session_state.torneo_actual = nombre_torneo
-                st.session_state.resultado_sorteo = None
+        st.header(f"🏆 {nombre_torneo}")
+        st.info(f"Total de jugadores inscritos: **{n_jugadores}**")
 
-            # Mostrar lista inicial de jugadores
-            with st.expander("Ver lista de jugadores cargados", expanded=True):
-                st.dataframe(
-                    df_jugadores[["Ran.", "Tit.", "Name", "Fed.", "FIDE"]].reset_index(
-                        drop=True
-                    ),
-                    use_container_width=True,
-                    hide_index=True,
+        if (
+            "torneo_actual" not in st.session_state
+            or st.session_state.torneo_actual != nombre_torneo
+        ):
+            st.session_state.torneo_actual = nombre_torneo
+            st.session_state.resultado_sorteo = None
+
+        cols_mostrar = [
+            c
+            for c in ["Ran.", "Tit.", nombre_col, "Fed.", "FIDE"]
+            if c in df_jugadores.columns
+        ]
+        with st.expander("Ver lista de jugadores cargados", expanded=True):
+            st.dataframe(
+                df_jugadores[cols_mostrar].reset_index(drop=True),
+                use_container_width=True,
+                hide_index=True,
+            )
+
+        if st.button("🎲 Asignar números aleatorios", type="primary"):
+            numeros_asignados = random.sample(
+                range(1, n_jugadores + 1), n_jugadores
+            )
+            df_resultado = pd.DataFrame(
+                {"Número Asignado": numeros_asignados, "Jugador": jugadores}
+            ).sort_values(by="Número Asignado").reset_index(drop=True)
+            st.session_state.resultado_sorteo = df_resultado
+
+        if st.session_state.resultado_sorteo is not None:
+            st.subheader("📋 Resultado del Sorteo")
+            st.dataframe(
+                st.session_state.resultado_sorteo,
+                use_container_width=True,
+                hide_index=True,
+            )
+
+            buffer = BytesIO()
+            with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+                st.session_state.resultado_sorteo.to_excel(
+                    writer, index=False, sheet_name="Sorteo"
                 )
 
-            # 2. Botón para asignar un número aleatorio único entre 1 y n
-            if st.button("🎲 Asignar números aleatorios", type="primary"):
-                # random.sample genera una lista con los números del 1 al n sin repeticiones
-                numeros_asignados = random.sample(
-                    range(1, n_jugadores + 1), n_jugadores
-                )
-
-                df_resultado = pd.DataFrame(
-                    {"Número Asignado": numeros_asignados, "Jugador": jugadores}
-                )
-
-                # Ordenar la tabla por el número asignado (del 1 al n)
-                df_resultado = df_resultado.sort_values(
-                    by="Número Asignado"
-                ).reset_index(drop=True)
-                st.session_state.resultado_sorteo = df_resultado
-
-            # Mostrar los resultados si ya se pulsó el botón
-            if st.session_state.resultado_sorteo is not None:
-                st.subheader("📋 Resultado del Sorteo")
-                st.dataframe(
-                    st.session_state.resultado_sorteo,
-                    use_container_width=True,
-                    hide_index=True,
-                )
-
-                # Opción extra: descargar el resultado en Excel
-                buffer = BytesIO()
-                with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
-                    st.session_state.resultado_sorteo.to_excel(
-                        writer, index=False, sheet_name="Sorteo"
-                    )
-
-                st.download_button(
-                    label="📥 Descargar resultado en Excel",
-                    data=buffer.getvalue(),
-                    file_name=f"Sorteo_{nombre_torneo[:25].replace(' ', '_')}.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                )
+            st.download_button(
+                label="📥 Descargar resultado en Excel",
+                data=buffer.getvalue(),
+                file_name=f"Sorteo_{nombre_torneo[:25].replace(' ', '_')}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
 
     except Exception as e:
-        st.error(f"Ocurrió un error al procesar el archivo: {e}")
+        st.error(f"Error al leer o procesar el archivo: {type(e).__name__} - {e}")
